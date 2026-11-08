@@ -166,9 +166,11 @@ Fit iterate(WorkingData data, Factors factors, const std::string& prior,
   return fit;
 }
 
-Fit greedy(const WorkingData& data, const std::string& prior, double threshold) {
+Fit greedy(const WorkingData& data, const std::string& prior, double threshold, int rank) {
   Fit fit;
   arma::uword capacity = std::min(data.X.n_rows, data.aligned ? data.subjects : data.X.n_cols);
+  // A positive rank caps the number of greedy factors.
+  if (rank > 0) capacity = std::min(capacity, static_cast<arma::uword>(rank));
   fit.factors = empty_factors(data.X.n_rows, data.X.n_cols, capacity);
   Factors& f = fit.factors;
   ResidualCache cache = initialize_residual(data, f);
@@ -326,7 +328,7 @@ Rcpp::List evblm_engine_cpp(const arma::mat& X, const Rcpp::List& D, bool aligne
   if (impute) data.X.elem(data.missing).zeros();
   Fit fit;
   if (method == "greedy" || method == "greedy+backfit") {
-    fit = greedy(data, prior, thres);
+    fit = greedy(data, prior, thres, rank);
     if (method == "greedy+backfit")
       fit = iterate(data, std::move(fit.factors), prior, impute, thres, max_iter, verbose, false);
   } else {
