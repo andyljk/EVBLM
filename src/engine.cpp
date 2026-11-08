@@ -169,8 +169,9 @@ Fit iterate(WorkingData data, Factors factors, const std::string& prior,
 Fit greedy(const WorkingData& data, const std::string& prior, double threshold, int rank) {
   Fit fit;
   arma::uword capacity = std::min(data.X.n_rows, data.aligned ? data.subjects : data.X.n_cols);
-  // A positive rank caps the number of greedy factors.
-  if (rank > 0) capacity = std::min(capacity, static_cast<arma::uword>(rank));
+  // A positive rank caps the number of greedy factors. One extra candidate is still fitted and then
+  // rejected, so the work matches an uncapped fit that stops at the same rank.
+  if (rank > 0) capacity = std::min(capacity, static_cast<arma::uword>(rank) + 1);
   fit.factors = empty_factors(data.X.n_rows, data.X.n_cols, capacity);
   Factors& f = fit.factors;
   ResidualCache cache = initialize_residual(data, f);
@@ -205,7 +206,7 @@ Fit greedy(const WorkingData& data, const std::string& prior, double threshold, 
     replace_loading(data, f, cache, k, loading);
     replace_score(data, f, cache, k, scores);
     double objective = evidence_lower_bound(data, f, cache, candidate.tau);
-    if (k > 0 && objective <= fit.elbo.back()) {
+    if ((k > 0 && objective <= fit.elbo.back()) || (rank > 0 && k == static_cast<arma::uword>(rank))) {
       // Undo the rejected component; signal and noise retain the last accepted fit.
       PriorResult zero;
       zero.mean.zeros(data.X.n_rows);
