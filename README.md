@@ -1,140 +1,161 @@
 # EVBLM
 
-Empirical variational Bayes longitudinal matrix factorization, with a C++ fitting
-engine and R interfaces for input validation and output formatting.
+**Empirical Variational Bayes Factorization for Longitudinal Matrix Data**
 
-From this project directory, install the package with `R CMD INSTALL .`.
-Rcpp, RcppArmadillo, and a C++17 compiler are required to build it.
+`EVBLM` is an R package for estimating low-rank structure and imputing missing values in high-dimensional longitudinal data. The model uses a common set of variable loadings and subject-specific factor scores that are correlated over time. This allows information to be shared across variables, subjects, and timepoints, including when an entire visit is missing for a subject.
+
+The method accommodates aligned or irregular measurement times. Prior and noise parameters are estimated from the data, and the number of factors can be selected automatically using a greedy algorithm followed by joint backfitting. The package provides an efficient C++ implementation of the method described in the manuscript by Jiakun Li and Eric F. Lock.
+
+## Installation
+
+Install the package from GitHub:
+
+```r
+install.packages("remotes")
+remotes::install_github("andyljk/EVBLM")
+```
+
+Installation requires a C++17 compiler. On Windows, use Rtools matching your R version; on macOS, install the Xcode Command Line Tools. The R dependencies `Rcpp` and `RcppArmadillo` are installed as needed.
+
+## Usage
+
+### Aligned timepoints
+
+For measurements taken at the same times across subjects, `X` is an array with dimensions **variables × subjects × timepoints**, and `D` is the corresponding vector of measurement times.
+
+The following example generates data with two underlying factors and temporally correlated scores, then estimates the signal without specifying the rank.
 
 ```r
 library(EVBLM)
 
-# Aligned: X has dimensions variables x subjects x visits.
-fit = evblm(X, D, R = 3, fn = "RBF")
+set.seed(714)
+p <- 40
+n <- 30
+D <- c(0, 1, 2, 4, 6)
+rank <- 2
 
-# Irregular: X and D are matching lists of subject matrices and visit times.
-fit = evblm(X_list, D_list, R = 3, fn = "EC")
+# Generate loadings and subject scores with RBF covariance over time.
+U <- matrix(rnorm(p * rank), nrow = p)
+K <- exp(-outer(D, D, "-")^2 / (2 * 2^2))
+V <- array(0, dim = c(n, rank, length(D)))
+for (r in seq_len(rank)) {
+  V[, r, ] <- matrix(rnorm(n * length(D)), nrow = n) %*% chol(K)
+}
 
-# Estimate the number of factors, then refine all factors jointly.
-fit = evblm(X, D, fn = "RBF", method = "greedy+backfit")
+S <- array(0, dim = c(p, n, length(D)))
+for (t in seq_along(D)) {
+  S[, , t] <- tcrossprod(U, V[, , t])
+}
+X <- S + array(rnorm(length(S), sd = 0.5), dim = dim(S))
 
-# Missing entries are marked NA.
-fit = evblm_impute(X, D, R = 3, fn = "RBF")
+# Select the number of factors and refine them jointly.
+fit <- evblm(X, D, fn = "RBF", method = "greedy+backfit")
+fit$n_factors
 
-# Estimate a sparse prior for each loading vector (requires ebnm).
-fit = evblm(X, D, R = 3, fn = "RBF", loading_prior = "point_normal")
+# Relative squared error for the estimated signal.
+sum((fit$S - S)^2) / sum(S^2)
 ```
 
-`fn = "Free"` is also available for aligned data. `method = "single"` fits one
-factor; `method = "greedy"` returns greedy estimation without backfitting.
-`mvEBNM()` and `irrEBNM()` expose the covariance updates for direct inspection.
-See `?evblm` and `?mvEBNM` for arguments and returned moment arrays.
+`fit$S` contains the estimated low-rank signal in the same shape as `X`. The relative squared error compares this estimate with the known simulated signal; it cannot be calculated for real data without a reference signal.
 
-`loading_prior` is available in both `evblm()` and `evblm_impute()`. Choices
-are `"normal"` (the default), `"point_normal"`, `"point_laplace"`,
-and `"normal_scale_mixture"`. All priors are centered at zero
-and estimated separately for each loading vector. Fits continue to use posterior
-means and second moments, so sparse priors do not generally yield exact-zero
-loading estimates. `fit$u$prior` records the family, and `fit$u$par` stores the
-Gaussian parameter vectors or the `ebnm` fitted-prior objects. Warm starts with
-likelihood and KL metadata must use the same loading prior.
-Normal scale mixtures retain each factor's initial scale grid and re-estimate
-its weights at subsequent updates, so changing the grid cannot lower the ELBO.
+### Missing data imputation
 
-The three new options require `ebnm`. The existing
-zero-factor boundary is retained when score second moments vanish; in that case
-a non-normal factor's stored prior is `NULL`.
+Mark missing entries as `NA` and use `evblm_impute()`. Both individual missing entries and entire missing subject visits can be accommodated.
 
-## Source organization
+```r
+# Randomly mask 20% of the entries in the simulated data.
+X_miss <- X
+missing_index <- sample.int(length(X), size = floor(0.20 * length(X)))
+X_miss[missing_index] <- NA
 
-- `src/engine.cpp`: factor selection, coordinate updates, convergence, and imputation.
-- `src/aligned.cpp`: aligned EC, Free, and RBF covariance estimation.
-- `src/irregular.cpp`: irregular EC and RBF covariance estimation and conditioning.
-- `src/helper.cpp` and `src/helper.h`: shared optimizer, time geometry, RBF kernel,
-  Gaussian loading update, SVD initialization, residual buffers, and ELBO summaries.
-- `src/bindings.cpp`: covariance entry points exposed to R.
-- `R/evblm.R`: validation and conversion between public arrays/lists and native matrices.
-- `tests/regression.R`: portable comparisons against fixtures from the original R code.
+fit_miss <- evblm_impute(X_miss, D, fn = "RBF")
 
-Normal-loading fits run entirely in C++; other loading priors call `ebnm` in R
-once per factor update. The covariance optimizer
-is R's native L-BFGS-B routine, called directly without R function callbacks.
-Single-factor initialization (including greedy proposals) uses restarted Lanczos
-when both matrix dimensions are at least 128. It applies matrix-vector products
-without constructing a Gram matrix or a full SVD. Small matrices and multi-factor
-initializations retain dense divide-and-conquer SVD. The iterative solver checks
-convergence and singular-triplet residuals, and its local generator leaves R's RNG
-state unchanged. Signs and bases within tied leading singular subspaces can differ.
+# Fill only the missing entries, retaining the observed values.
+X_completed <- X_miss
+X_completed[missing_index] <- fit_miss$S[missing_index]
 
-## Numerical compatibility
+# Relative squared error at the masked entries.
+sum((fit_miss$S[missing_index] - S[missing_index])^2) /
+  sum(S[missing_index]^2)
+```
 
-The reference implementations are the two scripts in `CSDA_Submission` from
-September 2026. The port preserves their update order, prior boundaries, covariance
-optimizer starts and tolerances. Imputation uses the Gaussian augmentation below
-instead of treating filled values as observed data.
-Comparisons use numerical tolerances because operation ordering and eigensolvers
-can change rounding and the selected start among numerically tied optima.
+The returned `S` is a fitted signal at all entries, rather than a completed dataset that preserves observed values. The assignment above creates that completed dataset. Imputations are point estimates.
 
-The following fitting conventions apply:
+### Irregular timepoints
 
-- Aligned fits can run `max_iter + 1` sweeps; irregular fits can run `max_iter`.
-- Aligned and irregular imputation stop on the sum of squared changes at missing
-  entries, following Algorithm 4. This corrects the irregular R stopping rule.
-- The initial ELBO is negative infinity until all point-mass initial factors update.
-- Irregular single-factor and greedy fitting retain their progress printing.
+When subjects have different measurement schedules, supply `X` as a list of **variables × timepoints** matrices, one per subject, and `D` as a matching list of time vectors. The number and timing of visits may differ across subjects.
 
-Aligned noise initialization uses data energy when SVD residuals are at roundoff;
-the first noise update waits until all factors have posterior moments. Both data
-layouts remove null factors using the loading criterion alone. Covariance
-eigendecomposition failures raise an explicit error.
+```r
+# Give each subject a subset of the visits from the preceding example.
+visits <- lapply(seq_len(n), function(i) {
+  sort(sample.int(length(D), size = sample(3:5, 1)))
+})
+X_list <- lapply(seq_len(n), function(i) {
+  matrix(X[, i, visits[[i]], drop = FALSE], nrow = p)
+})
+D_list <- lapply(visits, function(j) D[j])
 
-Malformed inputs and all-zero or wholly missing data are rejected by the R interface.
-Greedy selection is bounded by its existing factor-storage capacity; the original
-aligned script could instead overrun that capacity. Empty dimensions are rejected,
-and zero-factor backfitting is supported.
+fit_irregular <- evblm(X_list, D_list, fn = "RBF")
+fit_irregular$n_factors
+fit_irregular$S[[1]]  # Estimated signal for the first subject.
+```
 
-## Gaussian imputation and noise estimation
+Use `evblm_impute(X_list, D_list, fn = "RBF")` if the subject matrices contain `NA` entries. To impute a wholly missing visit, include its time in `D_list` and a corresponding column of `NA` values in `X_list`.
 
-Each missing value has an independent variational distribution
-`N(fitted mean, sigma²)`. Profiling its variance cancels its Gaussian normalizer
-against its entropy. If `RSS` includes squared residuals of the filled means and
-posterior signal variances over all entries, the bound is
-`-0.5 * sum(n_observed * log(2*pi*sigma²) + RSS/sigma²) - KL`.
-Thus each noise update is `sigma² = RSS / n_observed`. After updating the filled
-means, missing entries contribute only posterior signal uncertainty to `RSS`.
-Loading and score updates retain their existing form. This is a variational
-bound for the observed data; it is not the fully collapsed observed-data update
-that would also remove missing-entry signal uncertainty from factor updates.
+## Model options
 
-A completely unobserved aligned visit shares the observation-count-weighted mean
-noise variance of the observed visits. Those variances are optimized jointly to
-respect that constraint and the same bound. Entirely missing datasets remain
-invalid. The correction applies during greedy selection as well as backfitting.
+### Temporal covariance
 
-## Local validation and timing
+The `fn` argument specifies the covariance structure of each factor's scores over time. Its parameters are estimated separately for each factor.
 
-The development review compared 60 valid covariance/fitting cases against the R
-references at tolerance `2e-5`, including all five model variants, warm starts,
-imputation, zero factors, repeated times, and prior boundaries. An additional 100
-random residual-update sequences agreed with independently computed dense moments
-at tolerance `1e-12`.
-`R CMD check --no-manual` completed with no errors, warnings, or notes on the
-development machine (macOS arm64, R 4.5.2).
+| `fn` | Covariance structure | Supported data |
+| --- | --- | --- |
+| `"EC"` | Exchangeable correlation between distinct timepoints | Aligned and irregular |
+| `"RBF"` | Radial basis function kernel, with correlation decreasing with time separation | Aligned and irregular |
+| `"Free"` | Unrestricted covariance across timepoints | Aligned only |
 
-A local benchmark used 120 variables, 24 subjects, 3 factors, five aligned visits
-or irregular schedules of four to six visits, and `max_iter = 4`. Medians of three
-runs were:
+The default is `"EC"`. The covariance family is chosen by the user; its parameters are estimated from the data.
 
-| Model | Original R (s) | C++ package (s) |
-| --- | ---: | ---: |
-| Aligned EC | 0.106 | 0.002 |
-| Aligned Free | 0.046 | 0.002 |
-| Aligned RBF | 0.134 | 0.007 |
-| Irregular EC | 0.123 | 0.004 |
-| Irregular RBF | 2.313 | 0.038 |
+### Number of factors
 
-These are small local benchmarks, not general speedup guarantees. Relative fitted
-signal errors were at most `1.2e-9` in these cases. The comparison script is in
-`benchmarks/compare-reference.R` and uses the original scripts as its baseline.
+With `R` omitted, the default `method = "greedy+backfit"` adds factors sequentially and then updates them jointly. Alternatively, supply an initial number of factors for backfitting:
 
-The maintainer name and email in `DESCRIPTION` are placeholders for local development.
+```r
+fit_backfit <- evblm(X, D, R = 3, fn = "RBF", method = "backfit")
+fit_backfit$n_factors
+```
+
+Redundant factors can be removed during fitting, so the returned number may be smaller than the supplied `R`. See `?evblm` for convergence settings and the single-factor and greedy-only options.
+
+### Loading priors
+
+The default `loading_prior = "normal"` uses the Gaussian loading prior described in the manuscript. Additional shrinkage priors are available through the `ebnm` package:
+
+```r
+install.packages("ebnm")
+fit_sparse <- evblm(X, D, fn = "RBF", loading_prior = "point_normal")
+```
+
+The other choices are `"point_laplace"` and `"normal_scale_mixture"`. Each factor has a separately estimated prior. Spike-and-slab priors do not generally yield exact zeros in the posterior mean loadings.
+
+## Returned values
+
+The main components returned by `evblm()` and `evblm_impute()` are:
+
+| Component | Description |
+| --- | --- |
+| `S` | Estimated signal, with the same array or list structure as `X` |
+| `n_factors` | Number of retained factors for multi-factor fits |
+| `u`, `v` | Loading and score posterior moments and estimated prior parameters |
+| `elbo` | Evidence lower bound values recorded during fitting |
+| `noise` | Estimated noise precision (inverse variance), per visit for aligned data and shared for irregular data |
+
+The moment entries in `u$pos` and `v$pos` are posterior means and second moments, not variances. See `?evblm` and `?evblm_impute` for their dimensions and further options. The underlying empirical Bayes normal means routines are documented in `?mvEBNM` and `?irrEBNM`.
+
+## Reference and accompanying code
+
+Li, J. and Lock, E. F. *Empirical Variational Bayes Factorization for Longitudinal Matrix Data*. Manuscript.
+
+The [accompanying repository](https://github.com/andyljk/Longitudinal_Factorization) contains the original R implementation, example code, and the IFNβ gene time-course dataset used in the manuscript.
+
+For questions or bug reports, please [open an issue](https://github.com/andyljk/EVBLM/issues).
