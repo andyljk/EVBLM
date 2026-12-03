@@ -156,6 +156,6 @@ The moment entries in `u$pos` and `v$pos` are posterior means and second moments
 
 Li, J. and Lock, E. F. *Empirical Variational Bayes Factorization for Longitudinal Matrix Data*. [arXiv:2611.25065](https://arxiv.org/abs/2611.25065).
 
-The [accompanying repository](https://github.com/andyljk/Longitudinal_Factorization) contains the original R implementation, example code, and the IFNβ gene time-course dataset used in the manuscript.
+The [`paper/`](paper) folder contains the original R implementation, example code, and the IFNβ gene time-course dataset used in the manuscript. It is not part of the installed package; see [`paper/README.md`](paper/README.md) for how to run the scripts.
 
 For questions or bug reports, please [open an issue](https://github.com/andyljk/EVBLM/issues).
